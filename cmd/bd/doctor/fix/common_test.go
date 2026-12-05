@@ -1,6 +1,7 @@
 package fix
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -161,4 +162,33 @@ func TestLocalWorkspaceBeadsDir(t *testing.T) {
 			t.Fatalf("localWorkspaceBeadsDir() = %q, want %q", got, want)
 		}
 	})
+}
+
+// captureFixStdout runs fn with os.Stdout redirected and returns what it
+// printed there, which is where a fix handler reports.
+// (Ported with upstream #8400's tests from upstream common_test.go, where
+// #8077 added it; the fleet lineage does not carry #8077's test changes.)
+func captureFixStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	printed := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		printed <- string(b)
+	}()
+	orig := os.Stdout
+	os.Stdout = w
+	func() {
+		defer func() {
+			os.Stdout = orig
+			_ = w.Close()
+		}()
+		fn()
+	}()
+	out := <-printed
+	_ = r.Close()
+	return out
 }
