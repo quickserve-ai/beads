@@ -222,6 +222,85 @@ func TestCircuitBreaker_SharedState(t *testing.T) {
 	}
 }
 
+// TestCircuitBreaker_UnchangedClosedStateIsNotRewritten: every successful open
+// calls RecordSuccess, so rewriting an already-clean closed file turns a busy
+// host into a steady stream of file events that say nothing new.
+func TestCircuitBreaker_UnchangedClosedStateIsNotRewritten(t *testing.T) {
+	cb := newTestCircuitBreaker(t)
+	cb.RecordSuccess()
+
+	// Backdate, so a rewrite shows whatever the filesystem's mtime resolution.
+	recent := time.Now().Add(-circuitRewriteInterval / 2).Truncate(time.Second)
+	if err := os.Chtimes(cb.filePath, recent, recent); err != nil {
+		t.Fatal(err)
+	}
+	// A new breaker each time: the callers are mostly short-lived processes.
+	for i := 0; i < 20; i++ {
+		(&circuitBreaker{host: cb.host, port: cb.port, filePath: cb.filePath}).RecordSuccess()
+	}
+
+	info, err := os.Stat(cb.filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(recent) {
+		t.Fatalf("unchanged closed state was rewritten: mtime %s, want %s", info.ModTime(), recent)
+	}
+}
+
+// TestCircuitBreaker_UnchangedClosedStateKeepsMtimeFresh: the closed-file sweep
+// takes an old mtime to mean that nobody uses the breaker, so a breaker in use
+// still has to refresh it.
+func TestCircuitBreaker_UnchangedClosedStateKeepsMtimeFresh(t *testing.T) {
+	if circuitRewriteInterval >= legacyClosedSweepTTL {
+		t.Fatalf("circuitRewriteInterval %s must stay below legacyClosedSweepTTL %s", circuitRewriteInterval, legacyClosedSweepTTL)
+	}
+	cb := newTestCircuitBreaker(t)
+	cb.RecordSuccess()
+	old := time.Now().Add(-circuitRewriteInterval - time.Minute)
+	if err := os.Chtimes(cb.filePath, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cb.RecordSuccess()
+
+	info, err := os.Stat(cb.filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if age := time.Since(info.ModTime()); age > time.Minute {
+		t.Fatalf("closed state in use was not refreshed: age %s", age)
+	}
+}
+
+// TestCircuitBreaker_SkippedRewriteKeepsSharingState: a breaker that has been
+// skipping its writes must still see another's trip at once, and its next
+// success must still clear another's failure count.
+func TestCircuitBreaker_SkippedRewriteKeepsSharingState(t *testing.T) {
+	t.Setenv("BEADS_TEST_MODE", "") // need real breaker behavior
+	path := filepath.Join(t.TempDir(), "circuit.json")
+	cb1 := &circuitBreaker{host: "127.0.0.1", port: 99999, filePath: path}
+	cb2 := &circuitBreaker{host: "127.0.0.1", port: 99999, filePath: path}
+	for i := 0; i < 3; i++ {
+		cb1.RecordSuccess()
+	}
+
+	for i := 0; i < circuitFailureThreshold-1; i++ {
+		cb2.RecordFailure()
+	}
+	cb1.RecordSuccess()
+	if got := cb2.readState(); got.Failures != 0 {
+		t.Fatalf("success did not clear the shared failure count: %d", got.Failures)
+	}
+
+	for i := 0; i < circuitFailureThreshold; i++ {
+		cb2.RecordFailure()
+	}
+	if cb1.State() != circuitOpen || cb1.Allow() {
+		t.Fatalf("trip not seen through the shared file: state %q", cb1.State())
+	}
+}
+
 func TestCircuitBreaker_DifferentHostsSeparateState(t *testing.T) {
 	t.Setenv("BEADS_TEST_MODE", "")
 	// Two breakers for the same port but different hosts should have independent state.
