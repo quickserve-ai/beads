@@ -1,6 +1,7 @@
 package dolt
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,14 +52,20 @@ const (
 	// abandoned, with "no live process left to reuse or clean" its files
 	// (GH#4636) — is false wherever os.TempDir() still resolves to /tmp: any
 	// TMPDIR-less process (launchd, cron, a bare ssh command) uses the legacy
-	// path as its LIVE directory and rewrites its closed file on every
-	// successful connection. An unconditional remove therefore fought those
+	// path as its LIVE directory and keeps rewriting its closed file while
+	// connections succeed. An unconditional remove therefore fought those
 	// writers forever — recreate, delete, log, on every alternation of
 	// TMPDIR-set and TMPDIR-less invocations. A live writer keeps its file's
 	// mtime fresh, so an mtime TTL preserves the GH#4636 cleanup (a genuinely
 	// abandoned file only ages) without the churn. Generous on purpose: a
-	// writer that runs even once a day keeps its state.
+	// writer that runs even twice a day keeps its state.
 	legacyClosedSweepTTL = 24 * time.Hour
+
+	// circuitRewriteInterval is how old a breaker file must be before a write
+	// that would not change its contents is made anyway. Such a write only
+	// refreshes the mtime, which the closed-file sweep reads as "still in use",
+	// so this must stay well below legacyClosedSweepTTL.
+	circuitRewriteInterval = time.Hour
 )
 
 // circuitState is the shared file-based circuit breaker state.
@@ -347,10 +354,19 @@ func (cb *circuitBreaker) readState() circuitState {
 
 // writeState atomically writes the circuit state to the shared file.
 // Uses write-to-temp + rename for atomic updates visible to other processes.
+// A write that would not change the file is skipped until the file is
+// circuitRewriteInterval old.
 func (cb *circuitBreaker) writeState(state circuitState) {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return
+	}
+	// Every successful open lands here with a clean closed state, which is
+	// almost always what the file already holds.
+	if info, err := os.Stat(cb.filePath); err == nil && time.Since(info.ModTime()) < circuitRewriteInterval {
+		if current, err := os.ReadFile(cb.filePath); err == nil && bytes.Equal(current, data) {
+			return
+		}
 	}
 	tmp := cb.filePath + ".tmp"
 	if err := os.WriteFile(tmp, data, 0600); err != nil {
@@ -406,9 +422,9 @@ func CleanStaleCircuitBreakerFiles() {
 //
 // removeClosed additionally removes closed-state files whose mtime is older
 // than legacyClosedSweepTTL. It exists for the legacy "/tmp/beads-circuit"
-// directory (GH#4636): a closed state file is written on every successful
-// RecordSuccess, and since ephemeral ports mint a distinct filename per
-// connection, closed sidecars accumulate there with no other cleanup path.
+// directory (GH#4636): RecordSuccess leaves a closed state file behind, and
+// since ephemeral ports mint a distinct filename per connection, closed
+// sidecars accumulate there with no other cleanup path.
 // The TTL is what makes it safe alongside the directory's remaining LIVE
 // writers (TMPDIR-less processes, whose os.TempDir() is /tmp — they keep
 // their file's mtime fresh). The live directory must not pass true here —
