@@ -46,6 +46,11 @@ func (r *rawSQLRepositoryImpl) Query(ctx context.Context, query string, args ...
 		}
 		result.Rows = append(result.Rows, values)
 	}
+	// Close reads the results that are left and returns their error; without
+	// this check a failure after the first result set reads as a success.
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("db: RawSQL Query: remaining results: %w", err)
+	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("db: RawSQL Query: rows: %w", err)
 	}
